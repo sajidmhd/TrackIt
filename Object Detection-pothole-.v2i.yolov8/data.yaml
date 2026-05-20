@@ -1,0 +1,13 @@
+train: ../train/images
+val: ../valid/images
+test: ../test/images
+
+nc: 1
+names: ['pothole']
+
+roboflow:
+  workspace: object-detection-wxhp7
+  project: object-detection-pothole-uwqp2
+  version: 2
+  license: CC BY 4.0
+  url: https://universe.roboflow.com/object-detection-wxhp7/object-detection-pothole-uwqp2/dataset/2

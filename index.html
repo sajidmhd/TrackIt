@@ -1,0 +1,254 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>TrackIt — Debug SSE</title>
+<style>
+  body{font-family:Arial;margin:16px}
+  #progressBar{width:100%;height:14px;background:#eee;border-radius:6px;overflow:hidden;margin-top:8px}
+  #progressFill{height:100%;width:0;background:#28a745}
+  #debug{white-space:pre-wrap;background:#111;color:#0f0;padding:8px;border-radius:6px;margin-top:8px;max-height:200px;overflow:auto}
+  /* Improved sizes for video and map */
+  video#resultVideo {
+    display:block;
+    margin-top:12px;
+    width:100%;
+    max-width:1000px;
+    height:auto;
+    background:#000;
+  }
+  #map {
+    height:400px;           /* larger, nicer map area */
+    width:100%;
+    border:1px solid #ccc;
+    margin-top:12px;
+    background:#f5f5f5;
+  }
+  .btn { padding:6px 10px; background:#007bff; color:#fff; border:none; border-radius:4px; cursor:pointer;}
+</style>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+</head>
+<body>
+<h2>TrackIt — Debug SSE (verbose)</h2>
+<input id="file" type="file" accept="video/*"/>
+<button id="send" class="btn">Upload & Detect</button>
+<div id="status"></div>
+<div id="progressBar"><div id="progressFill"></div></div>
+<video id="resultVideo" controls></video>
+<div id="map"></div>
+<div id="debug">DEBUG OUTPUT:</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  // CONFIG — change this to your backend if different
+  const uploadUrl = 'http://127.0.0.1:8080/upload';
+
+  // UI elements
+  const fileInput = document.getElementById('file');
+  const sendBtn = document.getElementById('send');
+  const status = document.getElementById('status');
+  const progressFill = document.getElementById('progressFill');
+  const resultVideo = document.getElementById('resultVideo');
+  const debug = document.getElementById('debug');
+
+  function dbg(...args){
+    console.log(...args);
+    debug.innerText += "\n" + args.map(a => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
+    debug.scrollTop = debug.scrollHeight;
+  }
+
+  dbg('JS loaded — uploadUrl =', uploadUrl);
+
+  // Leaflet map - center on Kochi (Ernakulam)
+  const KOCHI_LAT = 9.931233;
+  const KOCHI_LON = 76.267303;
+  let map;
+  try {
+    map = L.map('map').setView([KOCHI_LAT, KOCHI_LON], 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19}).addTo(map);
+    dbg('Map initialized successfully');
+  } catch (err) {
+    dbg('ERROR initializing map:', err);
+  }
+
+  // markers store
+  let markers = [];
+  function clearMarkers(){ markers.forEach(m => map.removeLayer(m)); markers = []; }
+
+  // Plot detections but SKIP the last detection entry (commonly noisy)
+  function plotDetections(dets){
+    try {
+      clearMarkers();
+      const count = dets ? dets.length : 0;
+      // skip last one
+      const toPlot = count > 0 ? dets.slice(0, -1) : [];
+      dbg('Plotting', toPlot.length, 'detections (last removed)');
+      
+      let markerCount = 0;
+      toPlot.forEach((d, idx) => {
+        try {
+          const lat = d && d.gps && d.gps.lat;
+          const lon = d && d.gps && d.gps.lon;
+          if (typeof lat !== 'number' || typeof lon !== 'number') {
+            if (idx < 5) dbg('Skipping detection', idx, '- invalid GPS:', lat, lon);
+            return;
+          }
+          const marker = L.marker([lat, lon]).addTo(map);
+          markers.push(marker);
+          markerCount++;
+          const cls = d.class ?? d.cls ?? 'unknown';
+          const conf = d.confidence ?? d.conf ?? 0;
+          marker.bindPopup('Class: ' + cls + '<br>Conf: ' + (conf.toFixed ? conf.toFixed(2) : conf) + '<br>Frame: ' + (d.frame || '-'));
+        } catch (err) {
+          if (idx < 5) dbg('ERROR plotting detection', idx, ':', err.message);
+        }
+      });
+      
+      dbg('Successfully added', markerCount, 'markers to map');
+
+      if (toPlot.length > 0){
+        const last = toPlot[toPlot.length-1].gps;
+        if (last && typeof last.lat === 'number') {
+          dbg('Centering map on last detection:', last.lat, last.lon);
+          map.setView([last.lat, last.lon], 15);
+        }
+      } else {
+        // nothing to plot — keep Kochi view
+        dbg('No valid detections to plot, keeping default view');
+        map.setView([KOCHI_LAT, KOCHI_LON], 12);
+      }
+    } catch (err) {
+      dbg('ERROR in plotDetections:', err.message, err);
+    }
+  }
+
+  // Try to auto-play when data is ready (user clicked Upload so play is normally allowed)
+  function setAndPlayVideo(videoUrl){
+    if (!videoUrl) return;
+    resultVideo.style.display = 'block';
+    resultVideo.controls = true;
+    resultVideo.src = videoUrl;
+    resultVideo.load();
+    resultVideo.addEventListener('loadeddata', function onLoaded() {
+      resultVideo.removeEventListener('loadeddata', onLoaded);
+      resultVideo.play().catch(err => {
+        dbg('Autoplay blocked or play failed:', err);
+      });
+    });
+    // bring video into view
+    resultVideo.scrollIntoView({behavior:'smooth', block:'center'});
+  }
+
+  sendBtn.onclick = async () => {
+    dbg('Send clicked');
+    if (!fileInput.files.length){ alert('Choose a video'); dbg('No file chosen'); return; }
+    const f = fileInput.files[0];
+    dbg('File selected:', f.name, f.size, f.type);
+
+    status.innerText = 'Uploading...';
+    progressFill.style.width = '0%';
+    resultVideo.src = '';
+    clearMarkers();
+
+    try {
+      const form = new FormData();
+      form.append('video', f);
+      dbg('Posting to', uploadUrl);
+      const resp = await fetch(uploadUrl, { method:'POST', body: form });
+      dbg('POST completed, status:', resp.status);
+
+      // if server returned non-JSON, this will throw
+      const data = await resp.json();
+      dbg('Upload response JSON:', data);
+
+      // SSE flow: server returned an events_url
+      if (data.events_url) {
+        dbg('Server supports SSE; events_url:', data.events_url);
+        try {
+          const es = new EventSource(data.events_url);
+          es.onopen = () => { dbg('[SSE] open'); status.innerText = 'Processing started...'; };
+          es.onerror = (ev) => { dbg('[SSE] error', ev); status.innerText = 'SSE error (see debug)'; es.close(); };
+          es.addEventListener('progress', ev => {
+            dbg('[SSE] progress event:', ev.data);
+            const p = JSON.parse(ev.data).progress || 0;
+            progressFill.style.width = p + '%';
+            status.innerText = `Processing... ${p}%`;
+          });
+          es.addEventListener('done', ev => {
+            dbg('[SSE] done event payload:', ev.data);
+            const parsed = JSON.parse(ev.data);
+            const videoUrl = parsed.video;
+            const detectionsUrl = parsed.detections_url;
+            dbg('Using videoUrl from done:', videoUrl);
+            dbg('Using detectionsUrl from done:', detectionsUrl);
+            if (videoUrl) setAndPlayVideo(videoUrl);
+            
+            // Fetch detections from JSON endpoint
+            if (detectionsUrl) {
+              dbg('Fetching detections from:', detectionsUrl);
+              fetch(detectionsUrl)
+                .then(r => {
+                  dbg('Detections fetch status:', r.status);
+                  return r.json();
+                })
+                .then(dets => {
+                  dbg('Fetched detections:', dets.length, 'items');
+                  if (dets.length > 0) {
+                    dbg('First detection:', dets[0]);
+                  }
+                  plotDetections(dets);
+                })
+                .catch(err => {
+                  dbg('ERROR fetching detections:', err);
+                  plotDetections([]);
+                });
+            } else {
+              dbg('No detectionsUrl provided');
+              plotDetections(parsed.detections || []);
+            }
+            
+            status.innerText = 'Processing finished';
+            es.close();
+          });
+        } catch (err) {
+          dbg('Failed to open EventSource:', err);
+          status.innerText = 'SSE open failed (see debug).';
+        }
+        return;
+      }
+
+      // Non-SSE flow: server returned video + detections directly
+      if (data.video) {
+        dbg('Server returned direct video path:', data.video);
+        let videoUrl = data.video;
+        if (!videoUrl.startsWith('http://') && !videoUrl.startsWith('https://')) {
+          try {
+            const base = (new URL(uploadUrl)).origin;
+            videoUrl = base + (data.video.startsWith('/') ? '' : '/') + data.video;
+          } catch (e){
+            dbg('Could not build absolute URL from uploadUrl; using relative video value');
+          }
+        }
+        dbg('Final videoUrl used:', videoUrl);
+        setAndPlayVideo(videoUrl);
+        plotDetections(data.detections || []);
+        status.innerText = 'Processing finished (direct response)';
+        return;
+      }
+
+      dbg('Server JSON contained neither events_url nor video — server format unexpected', data);
+      status.innerText = 'Unexpected server response (see debug)';
+
+    } catch (err) {
+      dbg('Upload error:', err);
+      status.innerText = 'Upload failed (see debug)';
+    }
+  };
+
+  // global error handlers
+  window.addEventListener('error', e => { dbg('[window error]', e.message, e.filename, e.lineno); });
+  window.addEventListener('unhandledrejection', e => { dbg('[unhandled rejection]', e.reason); });
+
+</script>
+</body>
+</html>
